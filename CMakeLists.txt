@@ -20,7 +20,7 @@ if (MSVC)
 endif()
 
 if (APPLE)
-    add_compile_options(-mmacosx-version-min=10.15)
+    add_compile_options(-mmacosx-version-min=15.0)
 endif()
 
 # build nasal used object
