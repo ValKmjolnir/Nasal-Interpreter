@@ -110,20 +110,20 @@ void codegen::emit(u8 op, u32 imm, const span& loc) {
 
 void codegen::number_gen(number_literal* node) {
     f64 num = node->get_number();
-    comp.regist_number(num);
-    emit(op_pnum, comp.number_index(num), node->get_location());
+    auto index = comp.regist_number(num);
+    emit(op_pnum, index, node->get_location());
 }
 
 void codegen::string_gen(string_literal* node) {
     const auto& str = node->get_content();
-    comp.regist_string(str);
-    emit(op_pstr, comp.string_index(str), node->get_location());
+    auto index = comp.regist_string(str);
+    emit(op_pstr, index, node->get_location());
 }
 
 void codegen::bool_gen(bool_literal* node) {
     f64 num = node->get_flag() ? 1 : 0;
-    comp.regist_number(num);
-    emit(op_pnum, comp.number_index(num), node->get_location());
+    auto index = comp.regist_number(num);
+    emit(op_pnum, index, node->get_location());
 }
 
 void codegen::vector_gen(vector_expr* node) {
@@ -143,30 +143,77 @@ void codegen::hash_gen(hash_expr* node) {
     }
 }
 
-bool codegen::check_default_const(expr* node) {
-    if (node->get_type() == expr_type::ast_unary) {
-        auto un = static_cast<unary_operator*>(node);
-        if (!check_default_const(un->get_value())) {
-            die("invalid default parameter, expect number, strin, boolean or function", node);
-            return false;
-        }
-        return true;
+const_value codegen::const_inner_gen(expr* node) {
+    if (node->get_type() == expr_type::ast_func) {
+        die("cannot calculate functions", node);
+        return const_value::nil();
+    } else if (node->get_type() == expr_type::ast_nil) {
+        return const_value::nil();
+    } else if (node->get_type() == expr_type::ast_num) {
+        auto n = static_cast<number_literal*>(node);
+        auto index = comp.regist_number(n->get_number());
+        return const_value::num(index);
+    } else if (node->get_type() == expr_type::ast_str) {
+        auto n = static_cast<string_literal*>(node);
+        auto index = comp.regist_string(n->get_content());
+        return const_value::str(index);
+    } else if (node->get_type() == expr_type::ast_bool) {
+        auto n = static_cast<bool_literal*>(node);
+        auto index = comp.regist_number(n->get_flag() ? 1.0 : 0.0);
+        return const_value::num(index);
     }
-    if (node->get_type() != expr_type::ast_num &&
-        node->get_type() != expr_type::ast_str &&
-        node->get_type() != expr_type::ast_bool &&
-        node->get_type() != expr_type::ast_nil &&
-        node->get_type() != expr_type::ast_func) {
-        die("invalid default parameter, expect number, string, boolean or function", node);
-        return false;
+
+    if (node->get_type() != expr_type::ast_unary) {
+        die("invalid default value, expect nil, number, string or boolean here", node);
+        return const_value::nil();
     }
-    return true;
+
+    auto n = static_cast<unary_operator*>(node);
+    auto inner = const_inner_gen(n->get_value());
+    f64 num = 0;
+    switch (inner.get_type()) {
+        case const_value::type::CONST_NIL: num = 0.0; break;
+        case const_value::type::CONST_NUM:
+            num = comp.get_number_table().at(inner.get_index());
+            break;
+        case const_value::type::CONST_STR:
+            num = util::str_to_num(comp.get_string_table().at(inner.get_index()));
+            break;
+        default:
+            die("invalid default value, expect nil, number, string or boolean here", node);
+            return const_value::nil();
+    }
+
+    if (n->get_operator_type() == unary_operator::kind::negative) {
+        num = -num;
+    } else if (n->get_operator_type() == unary_operator::kind::bitwise_not) {
+        num = static_cast<f64>(~static_cast<i32>(num));
+    } else if (n->get_operator_type() == unary_operator::kind::logical_not) {
+        num = num == 0.0 ? 1.0 : 0.0;
+    }
+    auto index = comp.regist_number(num);
+    return const_value::num(index);
 }
 
-void codegen::func_gen(function* node) {
-    func_info fi;
+const_value codegen::const_gen(expr* node) {
+    if (node->get_type() == expr_type::ast_func) {
+        auto index = func_gen(static_cast<function*>(node), false);
+        return const_value::func(index);
+    }
 
-    // parameter list format check
+    if (node->get_type() != expr_type::ast_nil &&
+        node->get_type() != expr_type::ast_num &&
+        node->get_type() != expr_type::ast_str &&
+        node->get_type() != expr_type::ast_bool &&
+        node->get_type() != expr_type::ast_unary) {
+        die("invalid default value, expect nil, number, string or boolean here", node);
+        return const_value::nil();
+    }
+
+    return const_inner_gen(node);
+}
+
+void codegen::check_parameter_list(function* node) {
     bool checked_default = false;
     bool checked_dynamic = false;
     std::unordered_map<std::string, bool> argname;
@@ -187,17 +234,48 @@ void codegen::func_gen(function* node) {
         }
         // check redefinition
         const auto& name = tmp->get_parameter_name();
+        if (name == "me") {
+            die("\"me\" should not be parameter", tmp);
+        }
         if (argname.count(name)) {
             die("redefinition of parameter: " + name, tmp);
         } else {
             argname[name] = true;
         }
     }
+}
+
+u64 codegen::func_gen(function* node, bool need_push) {
+    func_info fi;
+
+    // parameter list format check
+    check_parameter_list(node);
 
     const auto newf = comp.code_size();
-    emit(op_newf, 0, node->get_location());
-    const auto lsize = comp.code_size();
-    emit(op_intl, 0, node->get_location());
+    const auto segment_begin = comp.code_size();
+    if (need_push) {
+        emit(op_pushf, 0, node->get_location());
+    }
+
+    // generate default values
+    std::vector<std::string> param_list;
+    for (auto tmp : node->get_parameter_list()) {
+        const auto& name = tmp->get_parameter_name();
+        param_list.push_back(name);
+        comp.regist_string(name);
+        switch (tmp->get_parameter_type()) {
+            case parameter::kind::normal_parameter:
+                fi.add_param(name);
+                break;
+            case parameter::kind::default_parameter: {
+                auto res = const_gen(tmp->get_default_value());
+                fi.add_default_param(name, res);
+            } break;
+            case parameter::kind::dynamic_parameter:
+                fi.add_dynamic_param(name);
+                break;
+        }
+    }
 
     // add special keyword 'me' into symbol table
     // this symbol is only used in local scope(function's scope)
@@ -205,35 +283,11 @@ void codegen::func_gen(function* node) {
     // after calling a hash, this keyword is set to this hash
     // this symbol's index will be 0
     local.push_back({{"me", 0}});
-
-    // generate parameter list
-    for (auto tmp : node->get_parameter_list()) {
-        const auto& name = tmp->get_parameter_name();
-        if (name == "me") {
-            die("\"me\" should not be parameter", tmp);
-        }
-        comp.regist_string(name);
-        switch (tmp->get_parameter_type()) {
-            case parameter::kind::normal_parameter:
-                fi.add_param(name);
-                emit(op_para, comp.string_index(name), tmp->get_location());
-                break;
-            case parameter::kind::default_parameter:
-                check_default_const(tmp->get_default_value());
-                calc_gen(tmp->get_default_value());
-                fi.add_default_param(name);
-                emit(op_deft, comp.string_index(name), tmp->get_location());
-                break;
-            case parameter::kind::dynamic_parameter:
-                fi.add_dynamic_param(name);
-                emit(op_dyn, comp.string_index(name), tmp->get_location());
-                break;
-        }
+    for (const auto& name : param_list) {
         regist_symbol(name);
     }
 
-    fi.set_entry(comp.code_size() + 1);
-    comp.code_at(newf).num = comp.code_size() + 1; // entry
+    fi.set_entry(comp.code_size() + 1); // entry
     usize jmp_ptr = comp.code_size();
     emit(op_jmp, 0, node->get_location());
 
@@ -246,11 +300,11 @@ void codegen::func_gen(function* node) {
     // add special varibale "arg", which is used to store overflowed args
     // but if dynamic parameter is declared, this variable will be useless
     // for example:
-    //     var f = func(a) {print(arg)}
+    //     var f = func(a) { print(arg) }
     //     f(1, 2, 3);
     // then the arg is [2, 3], because 1 is accepted by "a"
     // so in fact "f" is the same as:
-    //     var f = func(a, arg...) {return(arg)}
+    //     var f = func(a, arg...) { return(arg) }
     auto arg = std::string("arg");
     // this is used to avoid confliction with defined parameter
     while (local_symbol_find(arg) >= 0) {
@@ -266,7 +320,6 @@ void codegen::func_gen(function* node) {
     // we must check the local scope symbol list size
     // the local scope should not cause stack overflow
     // and should not greater than or equal to upvalue's max size(65536)
-    comp.code_at(lsize).num = local.back().size();
     fi.set_local_size(local.back().size());
     if (local.back().size() >= VM_STACK_DEPTH ||
         local.back().size() >= UINT16_MAX) {
@@ -284,7 +337,14 @@ void codegen::func_gen(function* node) {
     }
     comp.code_at(jmp_ptr).num = comp.code_size();
 
-    comp.regist_function(fi);
+    const auto segment_end = comp.code_size();
+    fi.set_segment(need_push ? segment_begin : jmp_ptr, segment_end);
+
+    auto index = comp.regist_function(fi);
+    if (need_push) {
+        comp.code_at(newf).num = index;
+    }
+    return index;
 }
 
 void codegen::call_gen(call_expr* node) {
@@ -1211,7 +1271,7 @@ void codegen::calc_gen(expr* node) {
         case expr_type::ast_hash:
             hash_gen(reinterpret_cast<hash_expr*>(node)); break;
         case expr_type::ast_func:
-            func_gen(reinterpret_cast<function*>(node)); break;
+            func_gen(reinterpret_cast<function*>(node), true); break;
         case expr_type::ast_call:
             call_gen(reinterpret_cast<call_expr*>(node)); break;
         case expr_type::ast_assign:
@@ -1379,9 +1439,8 @@ const error& codegen::compile(code_block* tree, bool repl_flag) {
 }
 
 void codegen::print(std::ostream& out) {
-    // func end stack, reserved for code print
-    std::stack<u64> func_begin_stack;
-    std::stack<u64> func_end_stack;
+    std::unordered_map<u64, const func_info*> segment_begins;
+    std::unordered_map<u64, u64> segment_ends;
 
     // print const numbers
     for (auto num : comp.get_number_table()) {
@@ -1396,8 +1455,14 @@ void codegen::print(std::ostream& out) {
     // print const functions
     for (const auto& func : comp.get_function_table()) {
         out << "  .function ";
-        func.dump(out);
+        func.dump(out, comp);
         out << "\n";
+
+        segment_begins.insert({ func.get_segment_begin(), &func });
+        segment_ends.insert({
+            func.get_segment_end(),
+            func.get_segment_begin()
+        });
     }
 
     // print blank line
@@ -1416,28 +1481,23 @@ void codegen::print(std::ostream& out) {
     for (u64 i = 0; i < comp.code_size(); ++i) {
         // print opcode index, opcode name, opcode immediate number
         const auto& c = comp.code_at(i);
-        if (!func_end_stack.empty() && i == func_end_stack.top()) {
-            out << std::hex << "<0x" << func_begin_stack.top() << std::dec << ">;\n";
+        if (segment_ends.count(i)) {
+            out << std::hex << "<0x" << segment_ends.at(i) << std::dec << ">;\n";
             // avoid two empty lines
-            if (c.op != op_newf) {
+            if (!segment_begins.count(i)) {
                 out << "\n";
             }
-            func_begin_stack.pop();
-            func_end_stack.pop();
         }
 
         // get function begin index and end index
-        if (c.op == op_newf) {
+        if (segment_begins.count(i)) {
             out << std::hex << "\nfunc <0x" << i << std::dec << " @ ";
             out << resm.get_ordered_file_list()[c.fidx] << ":" << c.line;
             out << ">:\n";
-            for (u64 j = i; j < comp.code_size(); ++j) {
-                if (comp.code_at(j).op == op_jmp) {
-                    func_begin_stack.push(i);
-                    func_end_stack.push(comp.code_at(j).num);
-                    break;
-                }
-            }
+
+            out << "  -> ";
+            segment_begins.at(i)->dump(out, comp);
+            out << "\n";
         }
 
         // output bytecode

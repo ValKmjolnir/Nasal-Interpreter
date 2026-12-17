@@ -66,8 +66,10 @@ private:
     void bool_gen(bool_literal*);
     void vector_gen(vector_expr*);
     void hash_gen(hash_expr*);
-    bool check_default_const(expr*);
-    void func_gen(function*);
+    const_value const_inner_gen(expr*);
+    const_value const_gen(expr*);
+    void check_parameter_list(function*);
+    u64 func_gen(function*, bool);
     void call_gen(call_expr*);
     void call_identifier(identifier*);
     void call_hash_gen(call_hash*);
